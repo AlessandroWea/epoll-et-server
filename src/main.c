@@ -1,14 +1,17 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -18,19 +21,20 @@
 #define RECV_BUFFER 8192
 #define DEFAULT_PORT 8080
 #define DEFAULT_WORKERS 4
-
-static volatile sig_atomic_t running = 1;
-static int epoll_fd = -1;
+#define TAG_LISTENER 1
+#define TAG_COMPLETION 2
 
 typedef enum {
     CLIENT_FREE = 0,
     CLIENT_READING,
+    CLIENT_QUEUED,
+    CLIENT_READY,
     CLIENT_WRITING,
 } client_state;
 
 typedef struct client {
     int fd;
-    client_state state;
+    _Atomic client_state state;
     char recv_buf[RECV_BUFFER];
     size_t recv_len;
     const char *send_ptr;
@@ -38,13 +42,24 @@ typedef struct client {
     size_t send_offset;
 } client;
 
+static volatile sig_atomic_t running = 1;
+static int epoll_fd = -1;
+static int completion_fd = -1;
 static client *clients;
+
+static pthread_mutex_t work_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t work_cond = PTHREAD_COND_INITIALIZER;
+static client *work_queue[MAX_CLIENTS];
+static size_t work_head;
+static size_t work_tail;
+static size_t work_count;
+static bool workers_stop;
 
 static const char fixed_response[] =
     "HTTP/1.1 200 OK\r\n"
     "Content-Type: text/plain\r\n"
     "Content-Length: 13\r\n"
-    "Connection: keep-alive\r\n"
+    "Connection: close\r\n"
     "\r\n"
     "Hello, world!";
 
@@ -66,41 +81,105 @@ static void close_client(client *c) {
         close(c->fd);
     }
     c->fd = -1;
-    c->state = CLIENT_FREE;
     c->recv_len = 0;
     c->send_ptr = NULL;
     c->send_len = 0;
     c->send_offset = 0;
+    atomic_store_explicit(&c->state, CLIENT_FREE, memory_order_release);
 }
 
 static client *take_client_slot(void) {
     static size_t next_slot;
     for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         size_t index = (next_slot + i) % MAX_CLIENTS;
-        if (clients[index].state == CLIENT_FREE)
+        if (atomic_load_explicit(&clients[index].state, memory_order_acquire) == CLIENT_FREE) {
+            next_slot = (index + 1) % MAX_CLIENTS;
             return &clients[index];
+        }
     }
     return NULL;
 }
 
-static int add_epoll_event(int fd, uint32_t events, client *c) {
+static int add_client_event(int fd, uint32_t events, client *c) {
     struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
     ev.events = events;
     ev.data.ptr = c;
     return epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
 }
 
-static void mod_epoll_event(client *c, uint32_t events) {
+static void mod_client_event(client *c, uint32_t events) {
     struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
     ev.events = events;
     ev.data.ptr = c;
     if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) == -1)
         close_client(c);
 }
 
+/* Called by the event-loop thread after it has removed the socket from epoll. */
+static bool queue_response(client *c) {
+    pthread_mutex_lock(&work_mutex);
+    if (work_count == MAX_CLIENTS || workers_stop) {
+        pthread_mutex_unlock(&work_mutex);
+        return false;
+    }
+
+    atomic_store_explicit(&c->state, CLIENT_QUEUED, memory_order_release);
+    work_queue[work_tail] = c;
+    work_tail = (work_tail + 1) % MAX_CLIENTS;
+    ++work_count;
+    pthread_cond_signal(&work_cond);
+    pthread_mutex_unlock(&work_mutex);
+    return true;
+}
+
+/* Workers sleep on the condition variable until the event loop queues a request. */
+static void *worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&work_mutex);
+        while (work_count == 0 && !workers_stop)
+            pthread_cond_wait(&work_cond, &work_mutex);
+        if (work_count == 0 && workers_stop) {
+            pthread_mutex_unlock(&work_mutex);
+            return NULL;
+        }
+
+        client *c = work_queue[work_head];
+        work_head = (work_head + 1) % MAX_CLIENTS;
+        --work_count;
+        pthread_mutex_unlock(&work_mutex);
+
+        /* Build the response off-thread; socket I/O remains owned by epoll. */
+        c->send_ptr = fixed_response;
+        c->send_len = sizeof(fixed_response) - 1;
+        c->send_offset = 0;
+        atomic_store_explicit(&c->state, CLIENT_READY, memory_order_release);
+
+        uint64_t one = 1;
+        while (write(completion_fd, &one, sizeof(one)) == -1 && errno == EINTR)
+            ;
+    }
+}
+
+static void process_completions(void) {
+    uint64_t value;
+    while (read(completion_fd, &value, sizeof(value)) == -1 && errno == EINTR)
+        ;
+
+    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+        client *c = &clients[i];
+        if (atomic_load_explicit(&c->state, memory_order_acquire) != CLIENT_READY)
+            continue;
+        atomic_store_explicit(&c->state, CLIENT_WRITING, memory_order_release);
+        mod_client_event(c, EPOLLOUT | EPOLLET | EPOLLRDHUP);
+    }
+}
+
 static void accept_connections(int listen_fd) {
     for (;;) {
-        int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK);
+        int fd = accept4(listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd == -1) {
             if (errno == EINTR)
                 continue;
@@ -117,59 +196,31 @@ static void accept_connections(int listen_fd) {
         }
 
         c->fd = fd;
-        c->state = CLIENT_READING;
         c->recv_len = 0;
         c->send_ptr = NULL;
         c->send_len = 0;
         c->send_offset = 0;
+        atomic_store_explicit(&c->state, CLIENT_READING, memory_order_release);
 
-        if (set_nonblocking(fd) == -1 || add_epoll_event(fd, EPOLLIN | EPOLLET | EPOLLRDHUP, c) == -1)
+        if (add_client_event(fd, EPOLLIN | EPOLLET | EPOLLRDHUP, c) == -1)
             close_client(c);
     }
 }
 
-/* Worker threads send prebuilt responses. Request parsing is intentionally
- * minimal: a complete request header ends with CRLFCRLF. */
-static void *worker_main(void *arg) {
-    (void)arg;
-    while (running) {
-        for (size_t i = 0; i < MAX_CLIENTS; ++i) {
-            client *c = &clients[i];
-            if (c->state != CLIENT_WRITING)
-                continue;
-
-            ssize_t n = send(c->fd, c->send_ptr + c->send_offset,
-                             c->send_len - c->send_offset, MSG_NOSIGNAL);
-            if (n > 0) {
-                c->send_offset += (size_t)n;
-                if (c->send_offset == c->send_len)
-                    close_client(c);
-            } else if (n == -1 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
-                close_client(c);
-            }
-        }
-        sched_yield();
-    }
-    return NULL;
-}
-
 static void handle_readable(client *c) {
     for (;;) {
-        ssize_t n = recv(c->fd, c->recv_buf + c->recv_len,
-                         sizeof(c->recv_buf) - c->recv_len - 1, 0);
+        size_t available = sizeof(c->recv_buf) - c->recv_len - 1;
+        ssize_t n = recv(c->fd, c->recv_buf + c->recv_len, available, 0);
         if (n > 0) {
             c->recv_len += (size_t)n;
             c->recv_buf[c->recv_len] = '\0';
 
             if (strstr(c->recv_buf, "\r\n\r\n")) {
-                c->state = CLIENT_WRITING;
-                c->send_ptr = fixed_response;
-                c->send_len = sizeof(fixed_response) - 1;
-                c->send_offset = 0;
-                mod_epoll_event(c, EPOLLOUT | EPOLLET | EPOLLRDHUP);
+                epoll_ctl(epoll_fd, EPOLL_CTL_DEL, c->fd, NULL);
+                if (!queue_response(c))
+                    close_client(c);
                 return;
             }
-
             if (c->recv_len == sizeof(c->recv_buf) - 1) {
                 close_client(c);
                 return;
@@ -189,13 +240,12 @@ static void handle_readable(client *c) {
 }
 
 static int make_listening_socket(uint16_t port) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd == -1)
         return -1;
 
     int one = 1;
-    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (set_nonblocking(fd) == -1)
+    if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == -1)
         goto fail;
 
     struct sockaddr_in addr;
@@ -204,9 +254,8 @@ static int make_listening_socket(uint16_t port) {
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(port);
 
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1)
-        goto fail;
-    if (listen(fd, LISTEN_BACKLOG) == -1)
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == -1 ||
+        listen(fd, LISTEN_BACKLOG) == -1)
         goto fail;
     return fd;
 
@@ -219,65 +268,100 @@ fail:
 int main(int argc, char **argv) {
     uint16_t port = DEFAULT_PORT;
     size_t worker_count = DEFAULT_WORKERS;
+    if (argc > 1) {
+        char *end = NULL;
+        long parsed = strtol(argv[1], &end, 10);
+        if (!end || *end != '\0' || parsed < 1 || parsed > 65535) {
+            fprintf(stderr, "invalid port: %s\n", argv[1]);
+            return EXIT_FAILURE;
+        }
+        port = (uint16_t)parsed;
+    }
+    if (argc > 2) {
+        char *end = NULL;
+        unsigned long parsed = strtoul(argv[2], &end, 10);
+        if (!end || *end != '\0' || parsed < 1 || parsed > 256) {
+            fprintf(stderr, "worker count must be between 1 and 256\n");
+            return EXIT_FAILURE;
+        }
+        worker_count = (size_t)parsed;
+    }
 
-    if (argc > 1)
-        port = (uint16_t)strtol(argv[1], NULL, 10);
-    if (argc > 2)
-        worker_count = (size_t)strtol(argv[2], NULL, 10);
-    if (worker_count == 0)
-        worker_count = 1;
-
-    signal(SIGINT, signal_handler);
-    signal(SIGTERM, signal_handler);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
 
     clients = calloc(MAX_CLIENTS, sizeof(*clients));
     if (!clients) {
-        perror("calloc");
+        perror("calloc clients");
         return EXIT_FAILURE;
     }
-    for (size_t i = 0; i < MAX_CLIENTS; ++i)
+    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
         clients[i].fd = -1;
+        atomic_init(&clients[i].state, CLIENT_FREE);
+    }
 
     int listen_fd = make_listening_socket(port);
-    if (listen_fd == -1)
+    if (listen_fd == -1) {
+        free(clients);
         return EXIT_FAILURE;
-
-    epoll_fd = epoll_create1(0);
-    if (epoll_fd == -1) {
-        perror("epoll_create1");
+    }
+    epoll_fd = epoll_create1(EPOLL_CLOEXEC);
+    completion_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (epoll_fd == -1 || completion_fd == -1) {
+        perror("epoll/eventfd setup");
         close(listen_fd);
+        if (epoll_fd >= 0) close(epoll_fd);
+        if (completion_fd >= 0) close(completion_fd);
+        free(clients);
         return EXIT_FAILURE;
     }
 
-    struct epoll_event listener;
-    listener.events = EPOLLIN | EPOLLET;
-    listener.data.fd = listen_fd;
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &listener) == -1) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.u64 = TAG_LISTENER;
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, listen_fd, &ev) == -1) {
         perror("epoll_ctl listener");
-        close(listen_fd);
-        close(epoll_fd);
+        close(listen_fd); close(completion_fd); close(epoll_fd); free(clients);
+        return EXIT_FAILURE;
+    }
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.u64 = TAG_COMPLETION;
+    if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, completion_fd, &ev) == -1) {
+        perror("epoll_ctl eventfd");
+        close(listen_fd); close(completion_fd); close(epoll_fd); free(clients);
         return EXIT_FAILURE;
     }
 
     pthread_t *workers = calloc(worker_count, sizeof(*workers));
     if (!workers) {
         perror("calloc workers");
+        close(listen_fd); close(completion_fd); close(epoll_fd); free(clients);
         return EXIT_FAILURE;
     }
-    for (size_t i = 0; i < worker_count; ++i) {
-        if (pthread_create(&workers[i], NULL, worker_main, NULL) != 0) {
+    size_t started_workers = 0;
+    for (; started_workers < worker_count; ++started_workers) {
+        int err = pthread_create(&workers[started_workers], NULL, worker_main, NULL);
+        if (err != 0) {
+            errno = err;
             perror("pthread_create");
-            worker_count = i;
-            running = 0;
             break;
         }
     }
+    if (started_workers == 0) {
+        free(workers); close(listen_fd); close(completion_fd); close(epoll_fd); free(clients);
+        return EXIT_FAILURE;
+    }
 
     struct epoll_event events[MAX_EVENTS];
-    fprintf(stderr, "Listening on 0.0.0.0:%u with %zu workers\n", port, worker_count);
-
+    fprintf(stderr, "Listening on 0.0.0.0:%u with %zu workers\n", port, started_workers);
     while (running) {
-        int count = epoll_wait(epoll_fd, events, MAX_EVENTS, 500);
+        int count = epoll_wait(epoll_fd, events, MAX_EVENTS, -1);
         if (count == -1) {
             if (errno == EINTR)
                 continue;
@@ -286,27 +370,58 @@ int main(int argc, char **argv) {
         }
 
         for (int i = 0; i < count; ++i) {
-            if (events[i].data.fd == listen_fd)
+            uint64_t tag = events[i].data.u64;
+            if (tag == TAG_LISTENER) {
                 accept_connections(listen_fd);
-            else {
+            } else if (tag == TAG_COMPLETION) {
+                process_completions();
+            } else {
                 client *c = events[i].data.ptr;
-                if (!c || c->state == CLIENT_FREE)
+                client_state state = atomic_load_explicit(&c->state, memory_order_acquire);
+                if (state == CLIENT_FREE || state == CLIENT_QUEUED || state == CLIENT_READY)
                     continue;
-                if (events[i].events & (EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+                if (events[i].events & (EPOLLERR | EPOLLHUP)) {
                     close_client(c);
-                } else if (c->state == CLIENT_READING && (events[i].events & EPOLLIN)) {
+                } else if (state == CLIENT_READING && (events[i].events & EPOLLIN)) {
                     handle_readable(c);
+                } else if (state == CLIENT_WRITING && (events[i].events & EPOLLOUT)) {
+                    for (;;) {
+                        ssize_t n = send(c->fd, c->send_ptr + c->send_offset,
+                                         c->send_len - c->send_offset, MSG_NOSIGNAL);
+                        if (n > 0) {
+                            c->send_offset += (size_t)n;
+                            if (c->send_offset == c->send_len)
+                                close_client(c);
+                        } else if (n == -1 && errno == EINTR) {
+                            continue;
+                        } else if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            break;
+                        } else {
+                            close_client(c);
+                        }
+                        break;
+                    }
                 }
             }
         }
     }
 
-    running = 0;
-    for (size_t i = 0; i < worker_count; ++i)
+    pthread_mutex_lock(&work_mutex);
+    workers_stop = true;
+    pthread_cond_broadcast(&work_cond);
+    pthread_mutex_unlock(&work_mutex);
+    for (size_t i = 0; i < started_workers; ++i)
         pthread_join(workers[i], NULL);
 
+    for (size_t i = 0; i < MAX_CLIENTS; ++i) {
+        if (atomic_load_explicit(&clients[i].state, memory_order_acquire) != CLIENT_FREE)
+            close_client(&clients[i]);
+    }
     close(listen_fd);
+    close(completion_fd);
     close(epoll_fd);
+    pthread_cond_destroy(&work_cond);
+    pthread_mutex_destroy(&work_mutex);
     free(workers);
     free(clients);
     return EXIT_SUCCESS;

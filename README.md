@@ -1,12 +1,6 @@
 # epoll-et-server
 
-A Linux HTTP server written in C using:
-
-- edge-triggered `epoll` (`EPOLLET`)
-- a preallocated pool of 65,536 client contexts
-- nonblocking sockets
-- one thread per configured worker
-- a fixed plain-text HTTP/1.1 response
+A Linux HTTP server in C using edge-triggered `epoll`, a preallocated pool of 65,536 client contexts, and a configurable worker pool. Workers block on a condition variable while idle instead of repeatedly scanning all client slots. The event-loop thread owns socket I/O; workers prepare queued responses and notify the loop through `eventfd`.
 
 ## Build and run
 
@@ -15,25 +9,12 @@ make
 ./epoll-et-server [port] [workers]
 ```
 
-The defaults are port `8080` and `4` workers.
+Defaults: port `8080`, 4 workers. Worker count can be set from 1 to 256.
 
 ```sh
 curl http://127.0.0.1:8080/
 ```
 
-A request is answered with:
+Each completed request receives a fixed `200 OK` plain-text response containing `Hello, world!`. The connection closes after the response. Press `Ctrl+C` to stop the server.
 
-```text
-HTTP/1.1 200 OK
-Content-Type: text/plain
-Content-Length: 13
-Connection: keep-alive
-
-Hello, world!
-```
-
-Press `Ctrl+C` to stop the server.
-
-## Design limitations
-
-This first implementation is intentionally small. HTTP request parsing is limited to detecting `\r\n\r\n`, and worker threads currently scan the client pool rather than consuming a work queue.
+The initial request handling is intentionally minimal: it treats `\r\n\r\n` as the end of the request headers, does not parse methods or paths, and closes requests whose headers exceed the fixed receive buffer.
