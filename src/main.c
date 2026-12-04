@@ -108,15 +108,6 @@ static int add_client_event(int fd, uint32_t events, client *c) {
     return epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &ev);
 }
 
-static void mod_client_event(client *c, uint32_t events) {
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = events;
-    ev.data.ptr = c;
-    if (epoll_ctl(epoll_fd, EPOLL_CTL_MOD, c->fd, &ev) == -1)
-        close_client(c);
-}
-
 /* Called by the event-loop thread after it has removed the socket from epoll. */
 static bool queue_response(client *c) {
     pthread_mutex_lock(&work_mutex);
@@ -151,7 +142,6 @@ static void *worker_main(void *arg) {
         --work_count;
         pthread_mutex_unlock(&work_mutex);
 
-        /* Build the response off-thread; socket I/O remains owned by epoll. */
         c->send_ptr = fixed_response;
         c->send_len = sizeof(fixed_response) - 1;
         c->send_offset = 0;
@@ -172,8 +162,32 @@ static void process_completions(void) {
         client *c = &clients[i];
         if (atomic_load_explicit(&c->state, memory_order_acquire) != CLIENT_READY)
             continue;
+
         atomic_store_explicit(&c->state, CLIENT_WRITING, memory_order_release);
-        mod_client_event(c, EPOLLOUT | EPOLLET | EPOLLRDHUP);
+
+        /* The socket was removed from epoll while the request was queued.
+         * Send from the event-loop thread, re-adding it only if a partial
+         * send leaves bytes pending. */
+        for (;;) {
+            ssize_t n = send(c->fd, c->send_ptr + c->send_offset,
+                             c->send_len - c->send_offset, MSG_NOSIGNAL);
+            if (n > 0) {
+                c->send_offset += (size_t)n;
+                if (c->send_offset == c->send_len) {
+                    close_client(c);
+                    break;
+                }
+            } else if (n == -1 && errno == EINTR) {
+                continue;
+            } else if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (add_client_event(c->fd, EPOLLOUT | EPOLLET | EPOLLRDHUP, c) == -1)
+                    close_client(c);
+                break;
+            } else {
+                close_client(c);
+                break;
+            }
+        }
     }
 }
 
